@@ -338,6 +338,89 @@ def sessions_in(panes: list[Pane], roots: tuple[str, ...]) -> list[Pane]:
     return matches
 
 
+class TmuxFailed(Exception):
+    """A tmux command that changes something failed, with what tmux said about it."""
+
+
+def _change(args: list[str]) -> str:
+    """Run a tmux command that changes something, and return what it printed.
+
+    Unlike ``_run_or_exit`` this raises, so that a caller halfway through building a session can
+    say how far it got before it leaves.
+    """
+    result = subprocess.run(command(args), capture_output=True, text=True, errors="surrogateescape", check=False)
+    if result.returncode != 0:
+        message = result.stderr.strip() or f"exit code {result.returncode}"
+        raise TmuxFailed(f"tmux {args[0]}: {message}")
+    return result.stdout.rstrip("\n")
+
+
+def _exact(session: str, window: int | None = None) -> str:
+    """A target for exactly this session, and this window of it: tmux's ``=`` turns off prefix matching."""
+    return f"={session}:" if window is None else f"={session}:{window}"
+
+
+def create_session(name: str, *, cwd: str, width: int, height: int, window_name: str | None) -> tuple[int, str]:
+    """Start a detached session at the given size, and return the index and pane id of its window.
+
+    ``window_name`` is passed only for a window that had automatic-rename off, because ``-n``
+    turns it off.
+    """
+    args = ["new-session", "-d", "-s", name, "-x", str(width), "-y", str(height), "-c", cwd]
+    if window_name is not None:
+        args += ["-n", window_name]
+    index, _, pane = _change([*args, "-P", "-F", "#{window_index} #{pane_id}"]).partition(" ")
+    return int(index), pane
+
+
+def move_window(session: str, source: int, target: int) -> None:
+    _change(["move-window", "-s", _exact(session, source), "-t", _exact(session, target)])
+
+
+def create_window(session: str, index: int, *, cwd: str, window_name: str | None) -> str:
+    """Add a window at ``index``, without switching to it, and return the id of its pane."""
+    args = ["new-window", "-d", "-t", _exact(session, index), "-c", cwd]
+    if window_name is not None:
+        args += ["-n", window_name]
+    return _change([*args, "-P", "-F", "#{pane_id}"])
+
+
+def split_pane(pane: str, *, cwd: str) -> str:
+    """Split ``pane``, without selecting the new one, and return the new pane's id.
+
+    The new pane comes right after ``pane`` in the window's order, so splitting each new pane in
+    turn keeps the panes in the order they were created.
+    """
+    return _change(["split-window", "-d", "-t", pane, "-c", cwd, "-P", "-F", "#{pane_id}"])
+
+
+def select_layout(pane: str, layout: str) -> None:
+    """Lay out the window of ``pane``: a layout name such as ``tiled``, or a layout string tmux printed."""
+    _change(["select-layout", "-t", pane, layout])
+
+
+def type_keys(pane: str, text: str) -> None:
+    """Type ``text`` into the pane as it is, without pressing Enter."""
+    # "--" ends the options, so a text such as "-bash" is typed rather than read as one
+    _change(["send-keys", "-t", pane, "-l", "--", text])
+
+
+def press_enter(pane: str) -> None:
+    _change(["send-keys", "-t", pane, "Enter"])
+
+
+def select_pane(pane: str) -> None:
+    _change(["select-pane", "-t", pane])
+
+
+def zoom_pane(pane: str) -> None:
+    _change(["resize-pane", "-Z", "-t", pane])
+
+
+def select_window(session: str, index: int) -> None:
+    _change(["select-window", "-t", _exact(session, index)])
+
+
 def switch_client(name: str) -> None:
     _run_or_exit(["switch-client", "-t", name], capture=False)
 

@@ -8,17 +8,18 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from tmux_tools import tmux
+from tmux_tools import claude_sessions, tmux
 from tmux_tools.claude_sessions import ClaudeSession
 from tmux_tools.commands import snapshot as command
 from tmux_tools.processes import ENVIRON_KEYS
-from tmux_tools.snapshot import ClaudeSnapshot, ProcessSnapshot, read
+from tmux_tools.snapshot import ClaudeSnapshot, ProcessSnapshot, read, write
 
 pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux is not installed")
 
@@ -130,3 +131,127 @@ def test_store_without_a_server_says_so(server: str, tmp_path: Path) -> None:
 def test_the_fixture_never_points_at_the_server_of_the_terminal(server: str) -> None:
     assert "TMUX" not in os.environ
     assert os.environ["TMUX_TMPDIR"] != "/tmp"
+
+
+def wait_for(check: Callable[[], bool], what: str, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not check():
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+
+
+def structure(server: str, name: str) -> tuple[list[str], list[str]]:
+    """The windows and panes of a session, in the terms a restore has to get right."""
+    # A name tmux keeps renaming after the running program is not part of what a restore promises:
+    # a fresh /bin/sh briefly runs locale, and the window is called that for a moment
+    windows = run(
+        server,
+        "list-windows",
+        "-t",
+        f"={name}",
+        "-F",
+        "#{window_index} #{?automatic-rename,-,#{window_name}} #{automatic-rename} #{window_zoomed_flag} "
+        "#{window_active}",
+    )
+    panes = run(
+        server,
+        "list-panes",
+        "-s",
+        "-t",
+        f"={name}",
+        "-F",
+        "#{window_index}.#{pane_index} #{pane_left},#{pane_top} #{pane_width}x#{pane_height} "
+        "#{pane_active} #{pane_current_path}",
+    )
+    return windows.splitlines(), panes.splitlines()
+
+
+def test_restore_rebuilds_the_session_and_resumes_claude_through_its_launcher(
+    server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+
+    # A stand-in for a claude-<profile> launcher, on the PATH of the server and of the restore
+    bin_dir, received = tmp_path / "bin", tmp_path / "launcher-argv"
+    bin_dir.mkdir()
+    launcher = bin_dir / "claude-tmuxtoolstest"
+    launcher.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{received}.tmp' && mv '{received}.tmp' '{received}'\n")
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    typed_marker = tmp_path / "typed-but-not-run"
+
+    run(server, "new-session", "-d", "-s", "keep", "-c", str(one))
+    run(server, "new-session", "-d", "-s", "orig", "-x", "120", "-y", "40", "-c", str(one))
+    run(server, "split-window", "-h", "-t", "=orig:0", "-c", str(two))
+    run(server, "split-window", "-v", "-t", "=orig:0.1", "-c", str(one))
+    run(server, "new-window", "-d", "-t", "=orig:4", "-n", "named", "-c", str(two))
+    run(server, "split-window", "-v", "-t", "=orig:4", "-c", str(one))
+    run(server, "resize-pane", "-Z", "-t", "=orig:4.1")
+    run(server, "select-window", "-t", "=orig:4")
+    run(server, "select-window", "-t", "=orig:0")
+    run(server, "select-pane", "-t", "=orig:0.2")
+    before = structure(server, "orig")
+
+    monkeypatch.setattr(command, "active_claude_sessions", lambda: {})
+    stored = tmp_path / "snapshot.json"
+    result = CliRunner().invoke(command.app, ["store", "-L", server, "--to", str(stored)])
+    assert result.exit_code == 0, result.output
+
+    # Give the first window a Claude Code pane and a program, the way a real store would record them
+    taken = read(stored)
+    orig = next(session for session in taken.sessions if session.name == "orig")
+    first = orig.windows[0]
+    panes = (
+        replace(first.panes[0], process=ProcessSnapshot(argv=("touch", str(typed_marker)), cwd=str(one))),
+        replace(
+            first.panes[1],
+            claude=ClaudeSnapshot(
+                session_id=SESSION,
+                cwd=str(two),
+                profile="tmuxtoolstest",
+                role="tester",
+                config_dir=None,
+                argv=("claude", "--resume", "stale"),
+            ),
+        ),
+        first.panes[2],
+    )
+    orig = replace(orig, windows=(replace(first, panes=panes), *orig.windows[1:]))
+    write(replace(taken, sessions=(orig,)), stored)
+
+    # tmux 3.4 crashes the whole server when it kills a session with a zoomed window in it
+    run(server, "resize-pane", "-Z", "-t", "=orig:4.1")
+    run(server, "kill-session", "-t", "=orig")
+    monkeypatch.setattr(claude_sessions, "running_session_ids", lambda: set())
+    result = CliRunner().invoke(
+        command.app, ["restore", "--from", str(stored), "--session", "orig", "-L", server, "--no-attach"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "1 Claude Code session resumed, 1 command typed without Enter" in result.output
+
+    wait_for(received.exists, "the launcher to run")
+    assert received.read_text().splitlines() == ["--agent-role", "tester", "--resume", SESSION]
+    wait_for(lambda: "touch" in run(server, "capture-pane", "-p", "-t", "=orig:0.0"), "the typed command")
+    assert not typed_marker.exists()
+
+    assert structure(server, "orig") == before
+
+
+def test_restore_refuses_a_session_name_that_is_taken_and_changes_nothing(
+    server: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(server, "new-session", "-d", "-s", "orig", "-c", str(tmp_path))
+    monkeypatch.setattr(command, "active_claude_sessions", lambda: {})
+    stored = tmp_path / "snapshot.json"
+    assert CliRunner().invoke(command.app, ["store", "-L", server, "--to", str(stored)]).exit_code == 0
+
+    before = structure(server, "orig")
+    result = CliRunner().invoke(
+        command.app, ["restore", "--from", str(stored), "--session", "orig", "-L", server, "--no-attach"]
+    )
+    assert result.exit_code == 1
+    assert "A session named 'orig' already exists on the tmux server." in result.output
+    assert structure(server, "orig") == before

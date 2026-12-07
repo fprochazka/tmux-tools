@@ -1,6 +1,6 @@
 # tmux-tools
 
-Command line helpers for tmux, shipped as one Python package that installs several commands: `tmux-here` for the session in the directory you are standing in, `tmux-there` for the sessions on the other machines on your tailnet, and `tmux-snapshot` for saving the sessions of this machine with the Claude Code sessions running in them.
+Command line helpers for tmux, shipped as one Python package that installs several commands: `tmux-here` for the session in the directory you are standing in, `tmux-there` for the sessions on the other machines on your tailnet, and `tmux-snapshot` for saving the sessions of this machine and bringing one back with its Claude Code sessions resumed.
 
 ## tmux-here
 
@@ -145,7 +145,7 @@ only = ["workshop", "attic"]
 
 ## tmux-snapshot
 
-Save every tmux session of this machine to a file, with the Claude Code sessions running in its panes.
+Save every tmux session of this machine to a file, with the Claude Code sessions running in its panes, and restore one of them later.
 
 **Why?** A reboot or a crashed tmux server takes every session with it. Recreating dozens of windows by hand, each in the right directory and each with its Claude Code session resumed under the right id, is an afternoon gone.
 
@@ -168,9 +168,47 @@ The Claude Code sessions are read with [cc-blackbox](https://pypi.org/project/cc
 
 Each `store` writes a new file to `$XDG_STATE_HOME/fprochazka-tmux-tools/snapshots/`, or to `~/.local/state/fprochazka-tmux-tools/snapshots/`, named by the UTC time it was taken, so the newest snapshot is the last name in the directory. Older files stay until you delete them, and a second `store` within the same second fails rather than replace the first one. `--to FILE` writes the snapshot elsewhere, replacing a file that is already there. The path goes to stdout and the counts to stderr. With no tmux server running, `store` exits with an error and writes nothing.
 
-`-L NAME` talks to the tmux server `tmux -L NAME` would, instead of the default one.
+### Restoring a session
 
-A window name or a path with a raw newline in it is cut short at the newline. tmux keeps one only in a window name given to `new-session -n` or `new-window -n`, and in a directory name.
+`restore` brings back one session of a snapshot, into the terminal you run it in:
+
+```
+$ tmux-snapshot restore
+
+   1) notes  3 windows, 2 Claude Code sessions
+   2) acme/shop  9 windows, 9 Claude Code sessions [exists]
+
+Enter number or session name to restore (Ctrl+C to cancel): 1
+Restored session 'notes' from /home/you/.local/state/fprochazka-tmux-tools/snapshots/20261207T093000Z.json: 3 windows, 4 panes, 2 Claude Code sessions resumed, 1 command typed without Enter.
+```
+
+It reads the newest snapshot, or the one `--from FILE` names. `--session NAME` (`-s`) picks the session without asking, and without a terminal to ask in it has to. `[exists]` marks a session that already runs on the tmux server, which cannot be restored.
+
+The session gets its windows at their stored indices, with their stored layout, each pane in its stored directory. A window whose name you set keeps that name, and the others go on naming themselves after the program they run. Then each pane gets what ran in it:
+
+* A Claude Code session started through a claude-code-auth-switch launcher is resumed through the same launcher, `claude-<profile> --agent-role <role> --resume <session-id>`, in the session's directory. Without a recorded role, `--agent-role` is left out and the launcher applies the role it recorded for that session.
+* Any other Claude Code session is resumed with `claude`, its original arguments and `--resume <session-id>`, replacing the `--continue`, `--resume`, `--session-id` and `--fork-session` it was started with. A `CLAUDE_CONFIG_DIR` it ran with is set again with `env`.
+* Any other program has its command line typed into the pane without Enter, so it is one keypress away and nothing starts twice by accident.
+* An idle shell gets nothing.
+
+Before anything changes, `restore` checks what would stand in the way, lists every problem it finds, and exits with 1 without touching tmux: a session with the name already runs, a Claude Code session of the snapshot runs right now (or the running sessions cannot be read to tell), a pane's directory is gone, or the `claude-<profile>` launcher or `claude` is not on PATH.
+
+Then it attaches to the session, or inside tmux switches the client to it. When `-L NAME` points at another tmux server than the one you are in, it prints the command that attaches instead. `--no-attach` stays where you are. The summary goes to stderr before the attach, so it is there when you detach.
+
+`-L NAME` talks to the tmux server `tmux -L NAME` would, instead of the default one, for both `store` and `restore`. That is also the way to try a restore on a scratch server first.
+
+### Known limits
+
+* The layout is exact at the stored window size. Attached from a terminal of another size, tmux scales it, and not always evenly.
+* Pane ids and the messaging sockets of the Claude Code sessions change, so anything that stored a `%N` pane id or a socket path points nowhere afterwards.
+* A pipeline is recorded by its first command only, and a pipeline whose first command already ended is recorded as an idle pane.
+* For a Claude Code session started without a launcher, a prompt given on the command line is given again.
+* Grouped sessions come back as independent sessions.
+* A window name or a path with a raw newline in it is cut short at the newline. tmux keeps one only in a window name given to `new-session -n` or `new-window -n`, and in a directory name. Other control characters in a window name come back as their `\0NN` text.
+* Older snapshots stay in the snapshots directory until you delete them.
+* A command line with a newline inside an argument is typed with a line break inside its quotes, so the shell shows it as a continuation and its first line cannot be edited at the prompt.
+* Typed commands are quoted for POSIX shells such as bash and zsh. fish reads a backslash inside single quotes differently, so a command line with one may come out changed there.
+* The check that the `claude-<profile>` launcher or `claude` is on PATH uses the PATH of the shell you run `restore` in. A tmux server that already runs may have started with another PATH, and its panes use that one.
 
 ## Installation
 
@@ -254,6 +292,7 @@ src/tmux_tools/
 ├── processes.py      # the program in the foreground of a pane, read from /proc
 ├── claude_sessions.py  # the running Claude Code sessions, and the command that resumes one
 ├── snapshot.py       # the snapshot file, and capturing a tmux server into it
+├── restore.py        # building one session of a snapshot again, and the checks before it
 ├── commands/
 │   ├── here.py       # the `tmux-here` command
 │   ├── there.py      # the `tmux-there` command
