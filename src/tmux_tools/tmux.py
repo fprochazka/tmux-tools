@@ -16,6 +16,43 @@ from .entrypoint import exec_process
 _PANE_FORMAT = "#{session_name}\t#{pane_current_path}"
 _SESSION_FORMAT = "#{session_name}\t#{session_path}"
 
+# The listings a snapshot reads separate their fields with a tab. The unit separator would be
+# the cleaner choice, but tmux prints a literal one in a format as the text \037. A tab can
+# still turn up inside a value: session names and names given to rename-window are stored with
+# their control characters escaped, but a window name given to new-session -n or new-window -n
+# keeps a raw tab or newline, and so can a path. So the one free-text field of each line, the
+# window name or the path, comes last and the line is split only as many times as there are
+# fields before it. A raw newline still cuts such a value short.
+_SEPARATOR = "\t"
+_WINDOW_FIELDS = (
+    "session_name",
+    "window_index",
+    "automatic-rename",
+    "window_layout",
+    "window_zoomed_flag",
+    "window_active",
+    "window_last_flag",
+    "window_width",
+    "window_height",
+    "window_name",
+)
+_WINDOW_FORMAT = _SEPARATOR.join(f"#{{{name}}}" for name in _WINDOW_FIELDS)
+_PANE_DETAIL_FIELDS = (
+    "session_name",
+    "window_index",
+    "pane_index",
+    "pane_id",
+    "pane_active",
+    "pane_pid",
+    "pane_start_command",
+    "pane_current_path",
+)
+_PANE_DETAIL_FORMAT = _SEPARATOR.join(f"#{{{name}}}" for name in _PANE_DETAIL_FIELDS)
+
+# The tmux server this process talks to: ``None`` for the default one, or the name ``tmux -L``
+# takes. Set once from a command line option, and read by every local tmux call.
+_socket_name: str | None = None
+
 # What a tmux command runs behind. Nothing for the tmux binary on this machine, ssh and its
 # options for a tmux on another one.
 Prefix = tuple[str, ...]
@@ -38,27 +75,80 @@ class Session:
     path: str
 
 
+@dataclass(frozen=True)
+class WindowInfo:
+    """One line of ``tmux list-windows -a``, with what it takes to build the window again."""
+
+    session: str
+    index: int
+    name: str
+    automatic_rename: bool
+    layout: str
+    zoomed: bool
+    active: bool
+    last: bool
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class PaneInfo:
+    """One line of ``tmux list-panes -a``, with what it takes to find the program running in it.
+
+    ``start_command`` is the command the pane was created with. It is empty for a pane that runs
+    the default shell, and otherwise the pane has no shell: ``pid`` is the program itself.
+    """
+
+    session: str
+    window_index: int
+    index: int
+    id: str
+    active: bool
+    pid: int
+    start_command: str
+    path: str
+
+
+def set_socket_name(name: str | None) -> None:
+    """Talk to the tmux server ``tmux -L name`` reaches from now on, or the default one for ``None``."""
+    global _socket_name
+    _socket_name = name or None
+
+
+def _tmux() -> list[str]:
+    """``tmux`` with the socket option, when one was set, right behind it."""
+    return ["tmux", "-L", _socket_name] if _socket_name else ["tmux"]
+
+
 def command(args: list[str], prefix: Prefix = LOCAL) -> list[str]:
     """The argv that runs ``tmux args``, on this machine or behind ``prefix``.
 
     ssh takes everything after the host name, joins it with spaces and hands the result to a
     login shell on the other side. Arguments that mean something to a shell, such as the tab
     inside a format string, arrive as two words unless they are quoted for it first.
+
+    The socket name from :func:`set_socket_name` applies to the tmux on this machine only. A
+    server on another machine is the default one there.
     """
     if not prefix:
-        return ["tmux", *args]
+        return [*_tmux(), *args]
     return [*prefix, shlex.join(["tmux", *args])]
 
 
 def _run(
     args: list[str], *, prefix: Prefix = LOCAL, capture: bool = True, quiet: bool = False
 ) -> subprocess.CompletedProcess[str]:
-    """Run tmux. ``capture`` keeps stdout, ``quiet`` drops stderr the way ``2> /dev/null`` does."""
+    """Run tmux. ``capture`` keeps stdout, ``quiet`` drops stderr the way ``2> /dev/null`` does.
+
+    Output that is not UTF-8, such as a path in another encoding, is decoded the way Python
+    decodes file names, so it fails nothing and encodes back to the same bytes.
+    """
     return subprocess.run(
         command(args, prefix),
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.DEVNULL if quiet else None,
         text=True,
+        errors="surrogateescape",
         check=False,
     )
 
@@ -144,6 +234,85 @@ def _fields(raw: str) -> tuple[str, str] | None:
     return name, path
 
 
+def version() -> str:
+    """What ``tmux -V`` says, such as ``tmux 3.4``, or an empty string when it says nothing."""
+    return _run(["-V"], quiet=True).stdout.strip()
+
+
+def socket_path() -> str:
+    """The socket path of the server, as the first field of ``TMUX`` spells it for its clients."""
+    return _run(["display-message", "-p", "#{socket_path}"], quiet=True).stdout.strip()
+
+
+def list_windows() -> list[WindowInfo]:
+    """Every window of every session, in the order tmux reports them: by session, then by index."""
+    windows: list[WindowInfo] = []
+    for raw in _run(["list-windows", "-a", "-F", _WINDOW_FORMAT], quiet=True).stdout.splitlines():
+        window = parse_window(raw)
+        if window is not None:
+            windows.append(window)
+    return windows
+
+
+def parse_window(raw: str) -> WindowInfo | None:
+    """One line of the window listing, or ``None`` when the line is not one."""
+    fields = raw.split(_SEPARATOR, len(_WINDOW_FIELDS) - 1)
+    if len(fields) != len(_WINDOW_FIELDS):
+        return None
+    session, index, automatic_rename, layout, zoomed, active, last, width, height, name = fields
+    try:
+        return WindowInfo(
+            session=session,
+            index=int(index),
+            name=name,
+            automatic_rename=_flag(automatic_rename),
+            layout=layout,
+            zoomed=_flag(zoomed),
+            active=_flag(active),
+            last=_flag(last),
+            width=int(width),
+            height=int(height),
+        )
+    except ValueError:
+        return None
+
+
+def list_pane_details() -> list[PaneInfo]:
+    """Every pane of every session, in the order tmux reports them: by session, window and index."""
+    panes: list[PaneInfo] = []
+    for raw in _run(["list-panes", "-a", "-F", _PANE_DETAIL_FORMAT], quiet=True).stdout.splitlines():
+        pane = parse_pane_detail(raw)
+        if pane is not None:
+            panes.append(pane)
+    return panes
+
+
+def parse_pane_detail(raw: str) -> PaneInfo | None:
+    """One line of the detailed pane listing, or ``None`` when the line is not one."""
+    fields = raw.split(_SEPARATOR, len(_PANE_DETAIL_FIELDS) - 1)
+    if len(fields) != len(_PANE_DETAIL_FIELDS):
+        return None
+    session, window_index, index, pane_id, active, pid, start_command, path = fields
+    try:
+        return PaneInfo(
+            session=session,
+            window_index=int(window_index),
+            index=int(index),
+            id=pane_id,
+            active=_flag(active),
+            pid=int(pid),
+            start_command=start_command,
+            path=path,
+        )
+    except ValueError:
+        return None
+
+
+def _flag(value: str) -> bool:
+    """A tmux flag or boolean option, which formats as ``1`` or ``0``."""
+    return value == "1"
+
+
 def is_within(path: str, root: str) -> bool:
     """True when ``path`` is ``root`` itself or sits below it.
 
@@ -178,11 +347,11 @@ def new_session_detached(name: str, path: str) -> None:
 
 
 def exec_attach(name: str) -> NoReturn:
-    _exec(["tmux", "attach", "-t", name])
+    _exec([*_tmux(), "attach", "-t", name])
 
 
 def exec_new_session(name: str, path: str) -> NoReturn:
-    _exec(["tmux", "new-session", "-s", name, "-c", path])
+    _exec([*_tmux(), "new-session", "-s", name, "-c", path])
 
 
 def _exec(argv: list[str]) -> NoReturn:
