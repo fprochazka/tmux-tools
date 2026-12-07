@@ -1,6 +1,6 @@
 # tmux-tools
 
-Command line helpers for tmux, shipped as one Python package that installs several commands: `tmux-here` for the session in the directory you are standing in, and `tmux-there` for the sessions on the other machines on your tailnet.
+Command line helpers for tmux, shipped as one Python package that installs several commands: `tmux-here` for the session in the directory you are standing in, `tmux-there` for the sessions on the other machines on your tailnet, and `tmux-snapshot` for saving the sessions of this machine with the Claude Code sessions running in them.
 
 ## tmux-here
 
@@ -143,6 +143,35 @@ only = ["workshop", "attic"]
 
 `only` is the whole list of devices to scan and `skip` takes devices out of it; with both in the file, `only` is used and `skip` is ignored. The names are the host names `tailscale status` shows, matched exactly.
 
+## tmux-snapshot
+
+Save every tmux session of this machine to a file, with the Claude Code sessions running in its panes.
+
+**Why?** A reboot or a crashed tmux server takes every session with it. Recreating dozens of windows by hand, each in the right directory and each with its Claude Code session resumed under the right id, is an afternoon gone.
+
+```
+$ tmux-snapshot store
+/home/you/.local/state/fprochazka-tmux-tools/snapshots/20261207T093000Z.json
+2 sessions, 14 windows, 11 Claude Code sessions.
+```
+
+`store` saves every session of the server: its windows with their index, name, size and pane layout, and for each pane its working directory and the program in its foreground. A shell waiting at its prompt is saved as an idle pane, and the pane that runs `tmux-snapshot store` itself counts as one.
+
+A pane running Claude Code also keeps:
+
+* the session's current id, from the Claude Code session registry rather than from the command line, because `/clear` gives a running session a new id while its command line keeps the old one;
+* the session's current directory;
+* the claude-code-auth-switch profile and role it was started with, when it went through a `claude-<profile>` launcher, and the `CLAUDE_CONFIG_DIR` it ran with;
+* the command line of its process.
+
+The Claude Code sessions are read with [cc-blackbox](https://pypi.org/project/cc-blackbox/). When they cannot be read, `store` says so on stderr and saves those panes as plain programs.
+
+Each `store` writes a new file to `$XDG_STATE_HOME/fprochazka-tmux-tools/snapshots/`, or to `~/.local/state/fprochazka-tmux-tools/snapshots/`, named by the UTC time it was taken, so the newest snapshot is the last name in the directory. Older files stay until you delete them, and a second `store` within the same second fails rather than replace the first one. `--to FILE` writes the snapshot elsewhere, replacing a file that is already there. The path goes to stdout and the counts to stderr. With no tmux server running, `store` exits with an error and writes nothing.
+
+`-L NAME` talks to the tmux server `tmux -L NAME` would, instead of the default one.
+
+A window name or a path with a raw newline in it is cut short at the newline. tmux keeps one only in a window name given to `new-session -n` or `new-window -n`, and in a directory name.
+
 ## Installation
 
 You need Python 3.12+ and [uv](https://docs.astral.sh/uv/).
@@ -167,6 +196,7 @@ There is no PyPI release, so install from a clone as an editable uv tool. The co
    ```bash
    tmux-here --help
    tmux-there --help
+   tmux-snapshot --help
    ```
 
 To upgrade, pull the clone and reinstall:
@@ -221,12 +251,17 @@ src/tmux_tools/
 ├── tmux.py           # the tmux binary, here or behind ssh, and matching panes against a directory
 ├── tailnet.py        # the devices on the tailnet, and reading their sessions over ssh
 ├── naming.py         # session names proposed from the git remote and the branch
+├── processes.py      # the program in the foreground of a pane, read from /proc
+├── claude_sessions.py  # the running Claude Code sessions, and the command that resumes one
+├── snapshot.py       # the snapshot file, and capturing a tmux server into it
 ├── commands/
 │   ├── here.py       # the `tmux-here` command
-│   └── there.py      # the `tmux-there` command
+│   ├── there.py      # the `tmux-there` command
+│   └── snapshot.py   # the `tmux-snapshot` command
 └── completions/      # the bash and zsh scripts `tmux-there completion` prints
 
-tests/                # unit tests for naming, pane matching, device selection, the prompts and the config file
+tests/                # unit tests for naming, pane matching, device selection, the prompts, the config file and snapshots,
+                      # and snapshot tests against a tmux server of their own
 ```
 
 A new tool is a new module under `commands/` plus a line in `[project.scripts]`, and why a rule is the way it is lives in the docstrings.

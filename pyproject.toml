@@ -21,6 +21,7 @@ classifiers = [
     "Topic :: Software Development",
 ]
 dependencies = [
+    "cc-blackbox>=0.16,<0.17",
     "rich>=14.0.0",
     "typer>=0.15.0",
 ]
@@ -32,6 +33,7 @@ Repository = "https://github.com/fprochazka/tmux-tools"
 [project.scripts]
 tmux-here = "tmux_tools.commands.here:main"
 tmux-there = "tmux_tools.commands.there:main"
+tmux-snapshot = "tmux_tools.commands.snapshot:main"
 
 [build-system]
 requires = ["hatchling"]
