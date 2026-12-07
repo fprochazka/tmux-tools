@@ -51,6 +51,16 @@ def active_claude_sessions() -> dict[int, ClaudeSession]:
     return sessions
 
 
+def running_session_ids() -> set[str]:
+    """The ids of every Claude Code session running on this machine, of any kind.
+
+    Raises whatever cc-blackbox raises.
+    """
+    from cc_blackbox import list_active_sessions
+
+    return {active.session_id for active in list_active_sessions() if active.session_id}
+
+
 def claude_command(
     *,
     session_id: str,
