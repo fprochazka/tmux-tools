@@ -13,7 +13,7 @@ import re
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +131,40 @@ def newest_snapshot(directory: Path) -> Path | None:
     except OSError:
         return None
     return directory / names[-1] if names else None
+
+
+def expired_snapshots(directory: Path, *, min_count: int, max_age: timedelta, now: datetime) -> list[Path]:
+    """The snapshots in ``directory`` older than ``max_age`` at ``now``, oldest first, without the newest ``min_count``.
+
+    The age comes from the file name. The modification time says when the file was last copied or
+    touched, not when the snapshot was taken. Symlinks, folders and files with other names are not
+    snapshots ``store`` wrote: they are not returned, and do not count among the newest ones.
+
+    A missing ``directory`` holds no snapshots. Any other failure to read it is an :class:`OSError`.
+    """
+    taken: list[tuple[datetime, Path]] = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                created_at = _file_time(entry.name)
+                if created_at is not None and entry.is_file(follow_symlinks=False):
+                    taken.append((created_at, directory / entry.name))
+    except FileNotFoundError:
+        return []
+
+    taken.sort(reverse=True)
+    return [path for created_at, path in reversed(taken[min_count:]) if now - created_at > max_age]
+
+
+def _file_time(name: str) -> datetime | None:
+    """The time in a snapshot's file name, ``None`` for a name :func:`file_name` does not write."""
+    # strptime alone also takes months, days and hours of a single digit
+    if not _FILE_NAME.fullmatch(name):
+        return None
+    try:
+        return datetime.strptime(name, f"{_FILE_TIME}.json").replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 def capture(
