@@ -1,10 +1,11 @@
-"""``tmux-snapshot``: save the tmux sessions of this machine, and bring one back with its Claude Code sessions."""
+"""``tmux-snapshot``: save the tmux sessions, bring one back with its Claude Code sessions, delete old snapshots."""
 
 from __future__ import annotations
 
 import os
 import re
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -21,6 +22,9 @@ from ..snapshot import SessionSnapshot, Snapshot
 # bash tests a selection with ^[0-9]+$; str.isdigit() would also accept "²" and then fail on int()
 _NUMBER = re.compile(r"[0-9]+")
 
+_AGE = re.compile(r"([0-9]+)([dhm])")
+_AGE_UNITS = {"d": timedelta(days=1), "h": timedelta(hours=1), "m": timedelta(minutes=1)}
+
 app = typer.Typer(add_completion=False, rich_markup_mode=None, no_args_is_help=True)
 
 SocketName = Annotated[
@@ -36,7 +40,10 @@ SocketName = Annotated[
 
 @app.callback()
 def snapshots() -> None:
-    """Save the tmux sessions of this machine, and bring one back with its Claude Code sessions resumed."""
+    """Save the tmux sessions of this machine, and bring one back with its Claude Code sessions resumed.
+
+    Old snapshots stay until you delete them, for example with gc.
+    """
 
 
 @app.command("store")
@@ -55,7 +62,7 @@ def store(
 
     Without --to, the file goes to $XDG_STATE_HOME/fprochazka-tmux-tools/snapshots/, or to
     ~/.local/state/fprochazka-tmux-tools/snapshots/, named by the UTC time it was taken. Older
-    snapshots stay there until you delete them.
+    snapshots stay there until you delete them, for example with tmux-snapshot gc.
     """
     tmux.require_installed()
     tmux.set_socket_name(socket_name)
@@ -242,6 +249,80 @@ def _attach(name: str, socket_name: str | None) -> None:
 def _same_server() -> bool:
     # TMUX is "<socket path>,<server pid>,<session id>" of the server this terminal is attached to
     return os.environ.get("TMUX", "").split(",")[0] == tmux.socket_path()
+
+
+def _age(value: str) -> timedelta:
+    """Parse ``--max-age``. A refused value is a usage error."""
+    match = _AGE.fullmatch(value)
+    if match is None:
+        raise typer.BadParameter(f"'{value}' is not a whole number followed by d, h or m, such as 7d, 12h or 90m.")
+    try:
+        age = int(match[1]) * _AGE_UNITS[match[2]]
+    except (OverflowError, ValueError):
+        # timedelta has a largest value, and int() refuses thousands of digits
+        raise typer.BadParameter("The age is too large.") from None
+    if not age:
+        raise typer.BadParameter(f"The age has to be at least 1{match[2]}.")
+    return age
+
+
+@app.command("gc")
+def gc(
+    min_count: Annotated[
+        int,
+        typer.Option("--min-count", metavar="N", min=1, help="Always keep the newest N snapshots, however old."),
+    ],
+    max_age: Annotated[
+        timedelta,
+        typer.Option(
+            "--max-age",
+            metavar="AGE",
+            parser=_age,
+            help="Keep every snapshot up to this age: a whole number followed by d, h or m, such as 7d, 12h or 90m.",
+        ),
+    ],
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the snapshots that would be deleted, and delete nothing.")
+    ] = False,
+) -> None:
+    """Delete old snapshots from the snapshots directory.
+
+    A snapshot is deleted only when it is older than --max-age and not among the newest
+    --min-count. The count wins over the age: when no new snapshot was stored for a long time,
+    the newest N are still there.
+
+    The age comes from the UTC time in the file name. Only files named the way store names them
+    are deleted or counted. Symlinks, folders and all other files are left alone.
+
+    The path of each deleted snapshot goes to stdout. Nothing is asked, and having nothing to
+    delete is a success. When a snapshot cannot be deleted, the rest still are, and the exit
+    code is 1.
+    """
+    directory = snapshot.snapshots_dir()
+    try:
+        expired = snapshot.expired_snapshots(directory, min_count=min_count, max_age=max_age, now=_now())
+    except OSError as failure:
+        die(f"Cannot read {directory}: {failure.strerror or failure}")
+
+    failed = False
+    for path in expired:
+        if not dry_run:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                # Someone else deleted it since the directory was read
+                continue
+            except OSError as failure:
+                warn(f"Cannot delete {path}: {failure.strerror or failure}")
+                failed = True
+                continue
+        line(str(path))
+    if failed:
+        raise SystemExit(1)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _count(number: int, noun: str) -> str:

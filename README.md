@@ -1,6 +1,6 @@
 # tmux-tools
 
-Command line helpers for tmux, shipped as one Python package that installs several commands: `tmux-here` for the session in the directory you are standing in, `tmux-there` for the sessions on the other machines on your tailnet, and `tmux-snapshot` for saving the sessions of this machine and bringing one back with its Claude Code sessions resumed.
+Command line helpers for tmux, shipped as one Python package that installs several commands: `tmux-here` for the session in the directory you are standing in, `tmux-there` for the sessions on the other machines on your tailnet, and `tmux-snapshot` for saving the sessions of this machine, bringing one back with its Claude Code sessions resumed, and deleting old snapshots.
 
 ## tmux-here
 
@@ -166,7 +166,7 @@ A pane running Claude Code also keeps:
 
 The Claude Code sessions are read with [cc-blackbox](https://pypi.org/project/cc-blackbox/). When they cannot be read, `store` says so on stderr and saves those panes as plain programs.
 
-Each `store` writes a new file to `$XDG_STATE_HOME/fprochazka-tmux-tools/snapshots/`, or to `~/.local/state/fprochazka-tmux-tools/snapshots/`, named by the UTC time it was taken, so the newest snapshot is the last name in the directory. Older files stay until you delete them, and a second `store` within the same second fails rather than replace the first one. `--to FILE` writes the snapshot elsewhere, replacing a file that is already there. The path goes to stdout and the counts to stderr. With no tmux server running, `store` exits with an error and writes nothing.
+Each `store` writes a new file to `$XDG_STATE_HOME/fprochazka-tmux-tools/snapshots/`, or to `~/.local/state/fprochazka-tmux-tools/snapshots/`, named by the UTC time it was taken, so the newest snapshot is the last name in the directory. Older files stay until you delete them, for example with [`gc`](#deleting-old-snapshots), and a second `store` within the same second fails rather than replace the first one. `--to FILE` writes the snapshot elsewhere, replacing a file that is already there. The path goes to stdout and the counts to stderr. With no tmux server running, `store` exits with an error and writes nothing.
 
 ### Restoring a session
 
@@ -197,6 +197,29 @@ Then it attaches to the session, or inside tmux switches the client to it. When 
 
 `-L NAME` talks to the tmux server `tmux -L NAME` would, instead of the default one, for both `store` and `restore`. That is also the way to try a restore on a scratch server first.
 
+### Deleting old snapshots
+
+`gc` deletes the snapshots that are older than `--max-age` and not among the newest `--min-count`. Both options are required:
+
+```
+$ tmux-snapshot gc --min-count 24 --max-age 7d
+/home/you/.local/state/fprochazka-tmux-tools/snapshots/20261129T080000Z.json
+/home/you/.local/state/fprochazka-tmux-tools/snapshots/20261129T090000Z.json
+```
+
+The count wins over the age: when no new snapshot was stored for a month, the newest 24 are still there. The age is a whole number followed by `d`, `h` or `m`, such as `7d`, `12h` or `90m`. It is counted from the UTC time in the file name, so copying or touching a file does not make it younger.
+
+Only files in the snapshots directory named the way `store` names them are deleted or counted. Symlinks, folders and files with other names are left alone.
+
+The path of each deleted snapshot goes to stdout, and `--dry-run` prints the same paths and deletes nothing. A snapshot that cannot be deleted is named on stderr, the rest are still deleted, and the exit code is 1. Having nothing to delete is a success.
+
+`gc` asks nothing and needs no tmux, so it can run from cron next to `store`:
+
+```
+0 * * * * /home/you/.local/bin/tmux-snapshot store 2>&1 | logger -t tmux-snapshot
+30 4 * * * /home/you/.local/bin/tmux-snapshot gc --min-count 24 --max-age 7d 2>&1 | logger -t tmux-snapshot
+```
+
 ### Known limits
 
 * The layout is exact at the stored window size. Attached from a terminal of another size, tmux scales it, and not always evenly.
@@ -205,7 +228,6 @@ Then it attaches to the session, or inside tmux switches the client to it. When 
 * For a Claude Code session started without a launcher, a prompt given on the command line is given again.
 * Grouped sessions come back as independent sessions.
 * A window name or a path with a raw newline in it is cut short at the newline. tmux keeps one only in a window name given to `new-session -n` or `new-window -n`, and in a directory name. Other control characters in a window name come back as their `\0NN` text.
-* Older snapshots stay in the snapshots directory until you delete them.
 * A command line with a newline inside an argument is typed with a line break inside its quotes, so the shell shows it as a continuation and its first line cannot be edited at the prompt.
 * Typed commands are quoted for POSIX shells such as bash and zsh. fish reads a backslash inside single quotes differently, so a command line with one may come out changed there.
 * The check that the `claude-<profile>` launcher or `claude` is on PATH uses the PATH of the shell you run `restore` in. A tmux server that already runs may have started with another PATH, and its panes use that one.
@@ -291,7 +313,7 @@ src/tmux_tools/
 ├── naming.py         # session names proposed from the git remote and the branch
 ├── processes.py      # the program in the foreground of a pane, read from /proc
 ├── claude_sessions.py  # the running Claude Code sessions, and the command that resumes one
-├── snapshot.py       # the snapshot file, and capturing a tmux server into it
+├── snapshot.py       # the snapshot file, capturing a tmux server into it, and which files are old enough to delete
 ├── restore.py        # building one session of a snapshot again, and the checks before it
 ├── commands/
 │   ├── here.py       # the `tmux-here` command
